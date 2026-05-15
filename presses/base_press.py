@@ -1,6 +1,4 @@
-"""
-KV Cache 压缩基类，基于 EleutherAI/pythia-70m 实现。
-"""
+"""KV Cache 压缩基类。"""
 
 import logging
 from contextlib import contextmanager
@@ -32,10 +30,7 @@ class BasePress:
         raise NotImplementedError("子类必须实现 compress 方法")
 
     def forward_hook(self, module: nn.Module, input: tuple, kwargs: dict, output: tuple):
-        """
-        forward hook，在 prefill 阶段压缩 KV Cache。
-        hook 接收: input=(hidden_states,), kwargs 包含 layer_past/position_embeddings 等。
-        """
+        """在 prefill 阶段压缩当前层 cache。"""
         hidden_states = input[0]
         cache = kwargs["layer_past"]
 
@@ -61,10 +56,7 @@ class BasePress:
 
     @contextmanager
     def __call__(self, model: PreTrainedModel) -> Generator:
-        """
-        上下文管理器：将压缩方法注册到模型的所有注意力层。
-        通过 model.base_model 访问骨干网络，遍历其 layers 中的 attention 模块。
-        """
+        """临时把压缩 hook 注册到所有 attention 层。"""
         self.post_init_from_model(model)
         backbone = model.base_model
         hooks = []

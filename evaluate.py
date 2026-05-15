@@ -1,13 +1,4 @@
-"""
-评测脚本：在 wikitext 和 pg-19 数据集上评测 Baseline 和 3 种 KV Cache 压缩算法。
-指标：PPL, TTFT, TPOT, Throughput, FLOPs
-
-压缩原理：
-  KV Cache 压缩通过 register_forward_hook（后钩子）实现。
-  hook 在每层 attention forward 完成后触发，压缩该层的 cache。
-  压缩不影响当前 forward pass 的 logits，只影响后续 forward pass。
-  因此 PPL 计算必须分两步：prefill 建压缩 cache → 用压缩 cache 逐 token 解码。
-"""
+"""评测 Baseline 与 3 种 KV Cache 压缩方法。"""
 
 import argparse
 import gc
@@ -27,9 +18,6 @@ sys.path.insert(0, os.path.dirname(__file__))
 from presses import KnormPress, SnapKVPress, PyramidKVPress
 
 
-# ============================================================
-# 配置
-# ============================================================
 MODEL_ID = "EleutherAI/pythia-70m"
 DEFAULT_MODEL_DIR = os.path.join(os.path.dirname(__file__), "model")
 DEFAULT_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -38,9 +26,6 @@ COMPRESSION_RATIOS = [0.25, 0.5, 0.75]
 MAX_NEW_TOKENS = 128
 
 
-# ============================================================
-# 可复现性
-# ============================================================
 def set_seed(seed: int = 42):
     random.seed(seed)
     np.random.seed(seed)
@@ -58,9 +43,6 @@ def clear_gpu():
         torch.cuda.synchronize()
 
 
-# ============================================================
-# FLOPs 估算
-# ============================================================
 def estimate_flops(num_layers, num_heads, head_size, seq_len, num_tokens_generated):
     hidden_size = num_heads * head_size
     ffn_size = 4 * hidden_size
@@ -86,7 +68,6 @@ def estimate_compressed_flops(num_layers, num_heads, head_size, original_seq_len
     hidden_size = num_heads * head_size
     ffn_size = 4 * hidden_size
 
-    # Prefill 仍处理原始长度（压缩发生在 prefill 之后）
     prefill_flops_per_layer = (
         6 * hidden_size * hidden_size * original_seq_len
         + 4 * num_heads * original_seq_len * original_seq_len * head_size
@@ -94,7 +75,6 @@ def estimate_compressed_flops(num_layers, num_heads, head_size, original_seq_len
     )
     prefill_flops = prefill_flops_per_layer * num_layers
 
-    # Decode 使用压缩后的 cache 长度
     decode_flops_per_token_per_layer = (
         6 * hidden_size * hidden_size
         + 4 * num_heads * compressed_seq_len * head_size
@@ -139,16 +119,9 @@ def get_cache_layer_lengths(cache) -> list[int]:
     return lengths
 
 
-# ============================================================
-# PPL 计算
-# ============================================================
 def compute_ppl_baseline(model, input_ids: torch.Tensor, device: torch.device):
     """
-    Baseline PPL：不压缩 KV Cache，使用与压缩方法一致的 prefill/decode 路径。
-
-    划分：context = 前 50% tokens（与压缩方法一致），target = 后 50% tokens。
-    使用逐 token decode 可以避免 fp16 下“一次完整 forward”和“cache decode”
-    两条路径的数值差异影响 Baseline 与压缩方法的比较。
+    Baseline 也走 prefill/decode，避免和压缩方法走不同数值路径。
     """
     seq_len = input_ids.shape[1]
     if seq_len <= 4:
@@ -181,14 +154,7 @@ def compute_ppl_baseline(model, input_ids: torch.Tensor, device: torch.device):
 
 def compute_ppl_with_press(model, input_ids: torch.Tensor, press, device: torch.device):
     """
-    压缩 PPL：prefill context 压缩 cache → decode target 用压缩 cache。
-
-    压缩通过 forward hook（后钩子）实现，不影响当前 forward pass 的 logits。
-    因此必须分两步：
-      1. Prefill context（hook 压缩 cache，logits 丢弃）
-      2. 逐 token decode target（用压缩 cache 计算 log-prob）
-
-    划分与 Baseline 一致：context = 前 50%，target = 后 50%。
+    hook 只影响后续 forward，因此先 prefill，再用压缩后的 cache 解码 target。
     """
     seq_len = input_ids.shape[1]
     if seq_len <= 4:
@@ -203,24 +169,20 @@ def compute_ppl_with_press(model, input_ids: torch.Tensor, press, device: torch.
     with torch.no_grad():
         cache = DynamicCache()
 
-        # Phase 1: Prefill context（hook 在此阶段压缩 cache）
         with press(model):
             outputs = model(context_ids, past_key_values=cache)
 
-        # context 最后一个位置的 logits 预测 target 的第一个 token。
         log_probs = torch.log_softmax(outputs.logits[0, -1], dim=-1)
         first_target_log_prob = log_probs[input_ids[0, context_len]].item()
         nlls.append(-first_target_log_prob)
 
-        # Phase 2: 逐 token decode target
         for i in range(trg_len - 1):
-            t = context_len + i  # 当前 token 在 input_ids 中的位置
+            t = context_len + i
             token = input_ids[:, t:t+1]
             pos = torch.tensor([[t]], device=device)
 
             outputs = model(token, past_key_values=cache, position_ids=pos)
 
-            # logits[0, -1] 预测的是 token[t+1]
             if t + 1 < seq_len:
                 log_probs = torch.log_softmax(outputs.logits[0, -1], dim=-1)
                 token_log_prob = log_probs[input_ids[0, t + 1]].item()
@@ -232,9 +194,6 @@ def compute_ppl_with_press(model, input_ids: torch.Tensor, press, device: torch.
     return math.exp(sum(nlls) / len(nlls))
 
 
-# ============================================================
-# 速度指标
-# ============================================================
 def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.device,
                           max_new_tokens: int = 128, max_context_length: int = 1024):
     """测量 TTFT, TPOT, Throughput"""
@@ -242,7 +201,6 @@ def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.devi
     input_ids = inputs.input_ids.to(device)
     context_len = input_ids.shape[1]
 
-    # Warmup（不计时）
     with torch.no_grad():
         warmup_len = min(64, context_len)
         if press and hasattr(press, 'window_size'):
@@ -257,9 +215,7 @@ def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.devi
             model(input_ids[:, :warmup_len], past_key_values=cache)
     clear_gpu()
 
-    # === 正式测量 ===
     if press:
-        # Prefill with compression
         cache = DynamicCache()
         torch.cuda.synchronize() if torch.cuda.is_available() else None
         t_prefill_start = time.perf_counter()
@@ -276,8 +232,6 @@ def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.devi
             if compressed_seq_lens_per_layer else cache.get_seq_length()
         )
 
-        # Prefill 的最后一个 logits 就是第一个生成 token 的分布；
-        # cache 已经在 hook 中压缩，可直接用于后续 decode。
         next_token = outputs.logits[0, -1].argmax().unsqueeze(0).unsqueeze(0)
         generated_ids = [next_token.item()]
 
@@ -292,7 +246,6 @@ def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.devi
         t_decode_end = time.perf_counter()
 
     else:
-        # Baseline: Prefill + Decode，无压缩
         cache = DynamicCache()
         torch.cuda.synchronize() if torch.cuda.is_available() else None
         t_prefill_start = time.perf_counter()
@@ -335,9 +288,6 @@ def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.devi
     }
 
 
-# ============================================================
-# 主评测
-# ============================================================
 def evaluate_method(model, tokenizer, texts: list[str], method_name: str, press,
                     device: torch.device, max_new_tokens: int = 128, max_context_length: int = 1024):
     results = {
@@ -364,14 +314,12 @@ def evaluate_method(model, tokenizer, texts: list[str], method_name: str, press,
         encodings = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_context_length)
         input_ids = encodings.input_ids.to(device)
 
-        # PPL
         if press:
             ppl = compute_ppl_with_press(model, input_ids, press, device)
         else:
             ppl = compute_ppl_baseline(model, input_ids, device)
         results["ppl_values"].append(ppl)
 
-        # 速度
         speed = measure_speed_metrics(model, tokenizer, text, press, device,
                                       max_new_tokens=max_new_tokens,
                                       max_context_length=max_context_length)
@@ -380,7 +328,6 @@ def evaluate_method(model, tokenizer, texts: list[str], method_name: str, press,
         results["throughput_values"].append(speed["throughput"])
         results["compressed_seq_lens"].append(speed["compressed_seq_len"])
 
-        # FLOPs
         flops = estimate_flops_from_cache_lengths(
             num_heads, head_size,
             speed["context_len"],
@@ -422,10 +369,7 @@ def format_markdown_table(all_results: dict, dataset_name: str) -> str:
     bl_throughput = baseline.get("mean_throughput_values", 0)
     bl_flops = baseline.get("mean_flops_values", 0) / 1e9
 
-    # 所有方法都参与比较，包括 Baseline。
-    # 物理意义：
-    #   PPL / TTFT / TPOT / FLOPs 越小越好；
-    #   Throughput 越大越好。
+    # throughput 越大越好，其余指标越小越好。
     metric_values = {}
     for name, res in all_results.items():
         metric_values[name] = {
@@ -541,7 +485,6 @@ def main():
         print(f"GPU: {torch.cuda.get_device_name(0)}")
         print(f"显存: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB")
 
-    # 加载模型
     model_source = args.model_dir
     if not os.path.exists(model_source):
         print(f"\n本地模型目录不存在，从 HuggingFace 加载: {MODEL_ID}")
@@ -563,7 +506,6 @@ def main():
           f"{model.config.num_attention_heads} 头, "
           f"hidden_size={model.config.hidden_size}")
 
-    # 全局 GPU 预热：多次 forward pass 使 GPU 达到稳定频率
     if torch.cuda.is_available():
         print("GPU 预热中...")
         dummy = torch.randint(0, 1000, (1, 256), device=device)
@@ -574,7 +516,6 @@ def main():
         clear_gpu()
         print("GPU 预热完成")
 
-    # 加载数据集
     print("\n加载数据集...")
     datasets_config = {}
     selected_datasets = set(args.datasets) if args.datasets else {"wikitext", "pg19"}
@@ -602,14 +543,12 @@ def main():
         pg19_path = os.path.join(args.data_dir, "pg19")
         if os.path.exists(pg19_path):
             pg19 = load_from_disk(pg19_path)
-            # pg19: 取第 1 条书，截断到 max_context_length * 4 字符
             pg19_text = pg19["test"]["text"][0][:args.max_context_length * 4]
             datasets_config["pg19"] = [pg19_text]
             print(f"  pg19: 1 个样本（第 1 条书，截断到 {len(pg19_text)} 字符）")
         else:
             print(f"  警告: pg19 数据集不存在于 {pg19_path}，跳过")
 
-    # 定义方法
     selected = set(args.methods) if args.methods else {"Baseline", "Knorm", "SnapKV", "PyramidKV"}
     methods = {}
     if "Baseline" in selected:
@@ -620,7 +559,6 @@ def main():
             if name in selected:
                 methods[f"{name}_{ratio}"] = cls(compression_ratio=ratio)
 
-    # 评测
     if not datasets_config:
         print("错误: 没有可用的数据集，请检查 --datasets 参数和数据目录")
         return
@@ -634,7 +572,7 @@ def main():
 
         for method_name, press in methods.items():
             print(f"\n--- {method_name} ---")
-            set_seed(args.seed)  # 每个方法开始前重置种子
+            set_seed(args.seed)
 
             results = evaluate_method(
                 model, tokenizer, texts, method_name, press, device,
@@ -647,7 +585,6 @@ def main():
             clear_gpu()
 
         table = format_markdown_table(dataset_results, dataset_name)
-        # 保存每个数据集的结果到独立子目录
         ds_dir = os.path.join(os.path.dirname(__file__), args.output_dir, dataset_name)
         os.makedirs(ds_dir, exist_ok=True)
 

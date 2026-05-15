@@ -1,9 +1,4 @@
-"""
-PyramidKV: 层级自适应 KV Cache 分配，采用金字塔结构。
-直接基于 EleutherAI/pythia-70m 实现。
-
-论文：PyramidKV (https://arxiv.org/abs/2406.02069)
-"""
+"""PyramidKV 压缩实现。"""
 
 import logging
 from dataclasses import dataclass
@@ -19,19 +14,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class PyramidKVPress(SnapKVPress):
     """
-    PyramidKV: 金字塔结构的层级自适应 KV Cache 分配。
     低层保留更多 token，高层保留更少。
-
-    参数
-    ----------
-    compression_ratio : float
-        要移除的 KV 对比例。
-    window_size : int
-        基础窗口大小。
-    kernel_size : int
-        池化核大小。
-    beta : int
-        控制金字塔陡峭程度。值越大，层间差异越大。
     """
 
     compression_ratio: float = 0.0
@@ -40,7 +23,7 @@ class PyramidKVPress(SnapKVPress):
     beta: int = 20
 
     def get_layer_budget(self, module: nn.Module, q_len: int) -> int:
-        """根据金字塔形状计算当前层的 KV Cache 预算"""
+        """计算当前层的保留预算。"""
         assert self.beta >= 1, "Beta 必须 >= 1"
 
         max_capacity_prompt = self.window_size + q_len * (1 - self.compression_ratio)

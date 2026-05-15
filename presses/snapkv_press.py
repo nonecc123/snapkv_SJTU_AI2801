@@ -1,9 +1,4 @@
-"""
-SnapKV: 基于注意力模式的 KV Cache 压缩算法。
-基于 EleutherAI/pythia-70m 实现。
-
-论文：SnapKV (https://arxiv.org/abs/2404.14469)
-"""
+"""SnapKV 压缩实现。"""
 
 import math
 from dataclasses import dataclass
@@ -22,10 +17,7 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def _apply_rotary_pos_emb(q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """
-    对 query 应用 RoPE。
-    pythia-70m 使用 partial_rotary_factor=0.25，只有前 rotary_ndims=16 维被旋转。
-    """
+    """对 query 应用部分 RoPE。"""
     rotary_ndims = cos.shape[-1]
     cos = cos.unsqueeze(1)
     sin = sin.unsqueeze(1)
@@ -38,10 +30,7 @@ def _apply_rotary_pos_emb(q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor)
 
 
 def _get_prerope_query(module: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
-    """
-    从融合 query_key_value 层提取 pre-RoPE query。
-    pythia-70m: head_size=64, num_heads=8, rotary_ndims=16。
-    """
+    """从融合的 QKV 投影中取出 pre-RoPE query。"""
     bsz, q_len, _ = hidden_states.shape
     num_heads = module.config.num_attention_heads
     head_dim = module.head_dim if hasattr(module, "head_dim") else module.head_size
@@ -56,17 +45,7 @@ def _get_prerope_query(module: nn.Module, hidden_states: torch.Tensor) -> torch.
 @dataclass
 class SnapKVPress(BasePress):
     """
-    SnapKV: 基于注意力的 KV Cache 压缩。
-    使用最近 window_size 个 token 的注意力模式估计历史 token 的重要性。
-
-    参数
-    ----------
-    compression_ratio : float
-        要移除的 KV 对比例（0 到 1 之间）。
-    window_size : int
-        用于计算重要性分数的最近 token 数量。
-    kernel_size : int
-        注意力权重平滑的池化核大小。
+    用最近窗口的注意力模式给历史 token 打分。
     """
 
     compression_ratio: float = 0.0
@@ -78,7 +57,7 @@ class SnapKVPress(BasePress):
 
     @staticmethod
     def compute_window_attention(module, hidden_states, keys, window_size, position_embeddings):
-        """计算最近 window_size 个 query 对前面 key 的注意力权重"""
+        """计算窗口 query 对历史 key 的注意力权重。"""
         bsz, _, k_len, head_size = keys.shape
 
         query_states = _get_prerope_query(module, hidden_states[:, -window_size:])
@@ -107,8 +86,7 @@ class SnapKVPress(BasePress):
         attentions: torch.Tensor,
         kwargs: dict,
     ) -> torch.Tensor:
-        """计算每个 KV 对的重要性分数"""
-        # 动态调整 window_size 以适应实际序列长度
+        """计算每个 KV 对的重要性分数。"""
         bsz, _, k_len, _ = keys.shape
         effective_window = min(self.window_size, k_len - 1)
         if effective_window < 1:
@@ -124,7 +102,7 @@ class SnapKVPress(BasePress):
         scores = attn_weights.mean(dim=-2)
         scores = F.avg_pool1d(scores, kernel_size=self.kernel_size, padding=self.kernel_size // 2, stride=1)
 
-        # GQA: 按 group 平均（pythia-70m group=1，不影响结果，但保证通用性）
+        # GQA 需要先合并同组 query head。
         num_kv_heads = getattr(module.config, "num_key_value_heads", module.config.num_attention_heads)
         num_key_value_groups = module.config.num_attention_heads // num_kv_heads
         scores = scores.view(bsz, num_kv_heads, num_key_value_groups, k_len - effective_window)

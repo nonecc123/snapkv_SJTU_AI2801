@@ -409,7 +409,7 @@ def aggregate_results(results_list: list[dict]) -> dict:
 
 
 def format_markdown_table(all_results: dict, dataset_name: str) -> str:
-    """生成带颜色标注的 Markdown 表格。绿色=最优，红色=最差。"""
+    """生成 GitHub 兼容的 Markdown 表格。🟢=最优，🔴=最差。"""
     lines = []
     lines.append(f"\n### 数据集: {dataset_name}\n")
     lines.append("| 方法 | 压缩比 | PPL | TTFT (ms) | TPOT (ms) | Throughput (tok/s) | FLOPs (G) | 压缩后长度 |")
@@ -476,9 +476,9 @@ def format_markdown_table(all_results: dict, dataset_name: str) -> str:
             return val_str
         val = metric_values[method_name][key]
         if math.isclose(val, best_values[key], rel_tol=1e-9, abs_tol=1e-12):
-            return f'<font color="green">**{val_str}**</font>'
+            return f'🟢 **{val_str}**'
         if math.isclose(val, worst_values[key], rel_tol=1e-9, abs_tol=1e-12):
-            return f'<font color="red">*{val_str}*</font>'
+            return f'🔴 *{val_str}*'
         return val_str
 
     for method_name, results in all_results.items():

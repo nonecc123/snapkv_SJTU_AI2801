@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+
+.env
+.venv/
+venv/
+
+model/
+data/
+outputs/
+outputs_*/
+
+
+.huggingface/
+.cache/

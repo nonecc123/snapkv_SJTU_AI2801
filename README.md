@@ -29,8 +29,8 @@
 
 ### 测试数据集
 
-- **wikitext**：维基百科英文文本，完整下载 test split（共 4358 条）。评测时过滤长度 ≤ 50 字符的条目，取全部约 1940 条有效文本中的`wikitext-max-samples`条，每条通过 tokenizer 截断到 `max_context_length` 个 token。
-- **pg-19**：超长文本数据集（Project Gutenberg 书籍），下载时仅获取 test split 的第 1 条。评测时截断到 `max_context_length * 4` 个字符。
+- **wikitext**：维基百科英文文本，完整下载 test split（共 4358 条）。评测时先过滤长度 ≤ 50 字符的条目，再按当前 PPL 和速度测试所需的最短 token 长度筛选，最后按 `--wikitext-max-samples` 取样。
+- **pg-19**：超长文本数据集（Project Gutenberg 书籍），下载时仅获取 test split 的第 1 条。实际评测时再按对应任务的 token 长度截断。
 
 ### 项目结构
 
@@ -100,7 +100,7 @@ python download.py --skip-wikitext   # 跳过 wikitext 下载
 
 ### 运行评测
 
-评测脚本 `evaluate.py` 会自动在 wikitext 和 pg-19 两个数据集上，对 Baseline（无压缩）和 3 种压缩算法（Knorm、SnapKV、PyramidKV）进行全面对比评测，并输出带颜色标注的 Markdown 表格。
+评测脚本 `evaluate.py` 会自动在 wikitext 和 pg-19 两个数据集上，对 Baseline（无压缩）和 3 种压缩算法（Knorm、SnapKV、PyramidKV）进行全面对比评测，并输出带最优/最差标记的 Markdown 表格。
 
 ```bash
 # 完整评测（所有算法 × 3 种压缩比 × 两个数据集）
@@ -121,11 +121,32 @@ python evaluate.py --datasets pg19 --methods Knorm
 # wikitext 限制样本数（pg19 不受影响，固定 1 条）
 python evaluate.py --datasets wikitext --wikitext-max-samples 50
 
+# 完整实验复现（每个方法串行重复 3 次，最终取平均）
+python evaluate.py \
+    --wikitext-max-samples 100 \
+    --wikitext-context-length 256 \
+    --wikitext-eval-length 32 \
+    --pg19-context-length 1024 \
+    --pg19-eval-length 128 \
+    --wikitext-input-len 256 \
+    --wikitext-max-new-tokens 32 \
+    --pg19-input-len 1024 \
+    --pg19-max-new-tokens 128 \
+    --repeat-runs 3 \
+    --seed 42 \
+    --compression-ratios 0.25 0.5 0.75
+
 # 自定义参数评测
 python evaluate.py \
-    --max-context-length 512 \
-    --max-new-tokens 64 \
-    --compression-ratios 0.25 0.5 0.75
+    --wikitext-context-length 256 \
+    --wikitext-eval-length 32 \
+    --pg19-context-length 1024 \
+    --pg19-eval-length 128 \
+    --wikitext-input-len 256 \
+    --wikitext-max-new-tokens 32 \
+    --pg19-input-len 1024 \
+    --pg19-max-new-tokens 128 \
+    --repeat-runs 3
 
 # 仅测试单一压缩比（快速验证）
 python evaluate.py --compression-ratios 0.5
@@ -134,7 +155,7 @@ python evaluate.py --compression-ratios 0.5
 python evaluate.py --methods Knorm --compression-ratios 0.5
 
 # 快速验证（wikitext 30 条样本）
-python evaluate.py --wikitext-max-samples 30 --max-context-length 512 --max-new-tokens 64
+python evaluate.py --wikitext-max-samples 30 --wikitext-context-length 256 --wikitext-eval-length 32
 
 # 指定模型和数据集路径
 python evaluate.py --model-dir /path/to/model --data-dir /path/to/data
@@ -154,12 +175,19 @@ python evaluate.py --model-dir /path/to/model --data-dir /path/to/data
 |------|--------|------|
 | `--model-dir` | `./model` | 模型文件目录。若目录不存在，自动从 HuggingFace 在线加载 |
 | `--data-dir` | `./data` | 数据集目录（需先运行 `download.py` 下载） |
-| `--max-new-tokens` | `128` | 速度评测时固定生成的 token 数。PPL 评测不受此参数影响 |
-| `--max-context-length` | `1024` | tokenizer 截断长度。每条文本会被截断到此长度的 token 数 |
+| `--wikitext-context-length` | `256` | wikitext 的 PPL 测试 prompt 长度 |
+| `--wikitext-eval-length` | `32` | wikitext 的 PPL 测试 target 长度 |
+| `--pg19-context-length` | `1024` | pg19 的 PPL 测试 prompt 长度 |
+| `--pg19-eval-length` | `128` | pg19 的 PPL 测试 target 长度 |
+| `--wikitext-input-len` | `256` | wikitext 的速度测试输入长度 |
+| `--wikitext-max-new-tokens` | `32` | wikitext 的速度测试生成长度 |
+| `--pg19-input-len` | `1024` | pg19 的速度测试输入长度 |
+| `--pg19-max-new-tokens` | `128` | pg19 的速度测试生成长度 |
+| `--repeat-runs` | `1` | 每个方法重复运行的次数；最终表格对所有重复结果取平均 |
 | `--compression-ratios` | `0.25 0.5 0.75` | 压缩比例列表。0.25 表示丢弃 25% 的 KV Cache，保留 75% |
 | `--datasets` | 全部 | 要评测的数据集，可选 `wikitext`、`pg19`，可组合使用 |
 | `--methods` | 全部 | 要评测的方法，可选 `Baseline`、`Knorm`、`SnapKV`、`PyramidKV`，可组合使用 |
-| `--wikitext-max-samples` | `None` | wikitext 数据集的最大评测样本数（仅对 wikitext 有效，pg19 固定为 1 条）。默认使用全部有效样本（约 1940 条），设为 50 可快速验证 |
+| `--wikitext-max-samples` | `None` | wikitext 数据集的最大评测样本数（仅对 wikitext 有效，pg19 固定为 1 条）。默认使用全部满足当前长度要求的样本，设为 50 可快速验证 |
 | `--output-dir` | `outputs` | 结果输出目录，按数据集自动创建子目录 |
 | `--seed` | `42` | 随机种子；在相同模型、数据和软件环境下用于保持 PPL 可复现 |
 
@@ -169,13 +197,13 @@ python evaluate.py --model-dir /path/to/model --data-dir /path/to/data
 
 **文本质量指标：**
 
-- **PPL (Perplexity，困惑度)**：衡量模型在压缩后的 KV Cache 上生成文本的质量。计算方式为 `exp(平均负对数似然)`。PPL 越低表示模型预测越准确，文本质量越高。Baseline 的 PPL 是无压缩时的上限参考；压缩算法的 PPL 相对 Baseline 的增幅反映了压缩对文本质量的损失程度。例如 PPL 从 148 上升到 173（+16.7%），表示压缩导致模型困惑度增加了 16.7%。
+- **PPL (Perplexity，困惑度)**：衡量模型在压缩后的 KV Cache 上生成文本的质量。计算方式为 `exp(平均负对数似然)`。PPL 测试可分别指定 prompt 长度和 target 长度，PPL 越低表示模型预测越准确，文本质量越高。Baseline 的 PPL 是无压缩时的上限参考；压缩算法的 PPL 相对 Baseline 的增幅反映了压缩对文本质量的损失程度。例如 PPL 从 148 上升到 173（+16.7%），表示压缩导致模型困惑度增加了 16.7%。
 
 **推理速度指标：**
 
 - **TTFT (Time To First Token，首字延迟)**：从输入到生成第一个 token 所需的时间（毫秒）。包含 prefill 阶段的全部计算时间。对于压缩方法，还包括计算重要性分数和压缩 KV Cache 的开销。TTFT 越低，用户感知到的响应越快。
 
-- **TPOT (Time Per Output Token，单 token 延迟)**：生成阶段除首 token 外的每个后续输出 token 平均耗时（毫秒）。计算方式为 `decode 总时间 / (生成 token 数 - 1)`。首 token 的时间计入 TTFT，后续 token 的时间计入 TPOT。速度评测固定生成 `max_new_tokens` 个 token，不因 EOS 提前结束，以保证不同方法在同一输出长度下比较。
+- **TPOT (Time Per Output Token，单 token 延迟)**：生成阶段除首 token 外的每个后续输出 token 平均耗时（毫秒）。计算方式为 `decode 总时间 / (生成 token 数 - 1)`。首 token 的时间计入 TTFT，后续 token 的时间计入 TPOT。速度评测固定生成对应数据集参数指定的 token 数（`--wikitext-max-new-tokens` 或 `--pg19-max-new-tokens`），不因 EOS 提前结束，以保证不同方法在同一输出长度下比较。
 
 - **Throughput (吞吐量)**：单位时间内生成的 token 数（tokens/秒）。计算方式为 `生成 token 数 / (TTFT + decode 总时间)`。Throughput 综合反映了 prefill 和 decode 两个阶段的整体效率。
 
@@ -191,7 +219,7 @@ python evaluate.py --model-dir /path/to/model --data-dir /path/to/data
 
 ### 评测设置
 
-**评测参数**：`--wikitext-max-samples 100 --max-context-length 512 --max-new-tokens 64 --seed 42`
+**评测参数**：`--wikitext-max-samples 100 --wikitext-context-length 256 --wikitext-eval-length 32 --pg19-context-length 1024 --pg19-eval-length 128 --wikitext-input-len 256 --wikitext-max-new-tokens 32 --pg19-input-len 1024 --pg19-max-new-tokens 128 --repeat-runs 3 --seed 42`
 
 **硬件环境**：
 - **GPU**：NVIDIA GeForce RTX 4060 Laptop GPU（8GB 显存）
@@ -201,8 +229,8 @@ python evaluate.py --model-dir /path/to/model --data-dir /path/to/data
 
 
 **数据集选取与截断机制**：
-- **wikitext**：从已下载的 test split（共 4358 条）中过滤长度 ≤ 50 字符的条目，得到约 1940 条有效文本。通过 `np.linspace` 从中均匀抽取 100 条作为评测样本，每条通过 tokenizer 截断到 512 个 token。
-- **pg-19**：使用下载时获取的第 1 条书，评测前截断到 `max_context_length × 4 = 2048` 个字符。
+- **wikitext**：从已下载的 test split（共 4358 条）中过滤长度 ≤ 50 字符的条目，再保留 token 数不少于 `max(256 + 32, 256) = 288` 的文本，最后通过 `np.linspace` 从中均匀抽取 100 条样本。
+- **pg-19**：使用下载时获取的第 1 条书。PPL 测试时直接取前 `1024 + 128 = 1152` 个 token，速度测试时直接取前 `1024` 个 token；`--pg19-max-new-tokens 128` 只控制生成长度，不参与输入截断。
 
 **预热机制**：
 
@@ -215,13 +243,13 @@ python evaluate.py --model-dir /path/to/model --data-dir /path/to/data
 
 **可复现性说明**：
 
-- **PPL（困惑度）**：在相同模型、数据、软件版本和随机种子下应保持一致。本实验的 5 次重复运行中，所有方法的 PPL 都完全相同。
+- **PPL（困惑度）**：在相同模型、数据、软件版本和随机种子下应保持一致。本实验的 3 次重复运行中，所有方法的 PPL 都完全相同。
 - **速度指标（TTFT、TPOT、Throughput）**：**不能保证复现**。即使在同一台机器上，速度也会受多种非算法因素影响：
   - GPU 动态加速频率、温度、散热和功耗策略，笔记本 GPU 尤其明显
   - CPU 调度、操作系统后台任务、杀毒软件、磁盘与内存活动
   - CUDA kernel 缓存、驱动状态、显存分配状态和先前工作负载
   - 是否接电、系统电源模式、风扇策略以及实验执行顺序
-- 因此本报告对每个配置重复运行 5 次，最终表格中的 `TTFT`、`TPOT` 和 `Throughput` 均为 5 次平均值；PPL、FLOPs 和压缩后长度则先检查 5 次完全一致，再写入最终表格。
+- 因此本报告对每个配置串行重复运行 3 次，最终表格中的 `TTFT`、`TPOT` 和 `Throughput` 均为 3 次平均值；PPL、FLOPs 和压缩后长度则先检查 3 次完全一致，再写入最终表格。
 - 本实验在 NVIDIA GeForce RTX 4060 Laptop GPU（8GB）上完成，速度指标只代表该硬件和当时机器状态下的平均表现。
 
 **PPL 计算方式**：
@@ -234,7 +262,7 @@ $$
 
 其中 $N$ 为评估的 token 数，$P(x_i \mid x_1,\ldots,x_{i-1})$ 为模型在给定前文条件下预测当前 token 的概率。
 
-具体实现中，将每条文本按 50/50 比例划分为 context（前半部分）和 target（后半部分），每种压缩方法评估的 target 范围完全一致：
+具体实现中，PPL 测试直接使用指定长度切分文本。本次实验中，wikitext 使用前 `256` 个 token 作为 context、后续 `32` 个 token 作为 target；pg19 使用前 `1024` 个 token 作为 context、后续 `128` 个 token 作为 target。每种压缩方法评估的 target 范围完全一致：
 
 - **Baseline**：不注册压缩 hook，但使用与压缩方法一致的两阶段流程。先输入 context 建立完整 KV Cache，并用 context 最后一个位置的 logits 计算 target 第一个 token 的负对数似然；随后逐 token decode target，累加后续 target token 的负对数似然。这样可以避免 fp16 下“一次完整 forward”和“cache decode”两条路径的数值差异影响对比。
 
@@ -244,54 +272,54 @@ $$
 
 > **图例**：🟢 **加粗** = 所有方法中该指标最优，🔴 *斜体* = 所有方法中该指标最差，比较时包含 Baseline。括号内为相对 Baseline 的变化百分比。
 
-> 下列表格由 `python evaluate.py --wikitext-max-samples 100 --max-context-length 512 --max-new-tokens 64 --seed 42` 运行 5 次后，汇总生成。`TTFT`、`TPOT` 和 `Throughput` 为 5 次平均值；PPL、FLOPs 和压缩后长度在 5 次实验中完全一致。
+> 下列表格由 `python evaluate.py --wikitext-max-samples 100 --wikitext-context-length 256 --wikitext-eval-length 32 --pg19-context-length 1024 --pg19-eval-length 128 --wikitext-input-len 256 --wikitext-max-new-tokens 32 --pg19-input-len 1024 --pg19-max-new-tokens 128 --repeat-runs 3 --seed 42` 生成。`TTFT`、`TPOT` 和 `Throughput` 为 3 次平均值；PPL、FLOPs 和压缩后长度在 3 次实验中完全一致。
 
-<p align="center"><strong>表 1：wikitext 数据集评测结果（100 条样本，速度指标为 5 次平均）</strong></p>
-
-| 方法 | 压缩比 | PPL | TTFT (ms) | TPOT (ms) | Throughput (tok/s) | FLOPs (G) | 压缩后长度 |
-|------|--------|-----|-----------|-----------|-------------------|-----------|-----------|
-| Baseline | N/A | 🟢 **89.8056** | 🟢 **6.4554** | 4.3916 | 232.3391 | 🔴 *12.6071* | 139 |
-| Knorm_0.25 | 0.25 | 101.6803 (+13.2%) | 7.1336 (+10.5%) | 4.2287 (-3.7%) | 236.9817 (+2.0%) | 12.5794 (-0.2%) | 104 |
-| SnapKV_0.25 | 0.25 | 108.3112 (+20.6%) | 10.4836 (+62.4%) | 4.1819 (-4.8%) | 236.1743 (+1.7%) | 12.5794 (-0.2%) | 104 |
-| PyramidKV_0.25 | 0.25 | 107.2303 (+19.4%) | 10.3499 (+60.3%) | 4.1798 (-4.8%) | 236.1596 (+1.6%) | 12.5796 (-0.2%) | 105 |
-| Knorm_0.5 | 0.5 | 129.5990 (+44.3%) | 7.3615 (+14.0%) | 4.2625 (-2.9%) | 236.5928 (+1.8%) | 12.5520 (-0.4%) | 69 |
-| SnapKV_0.5 | 0.5 | 151.0283 (+68.2%) | 10.4293 (+61.6%) | 4.1629 (-5.2%) | 237.2553 (+2.1%) | 12.5520 (-0.4%) | 69 |
-| PyramidKV_0.5 | 0.5 | 149.6214 (+66.6%) | 10.2492 (+58.8%) | 🟢 **4.1450 (-5.6%)** | 237.6090 (+2.3%) | 12.5522 (-0.4%) | 70 |
-| Knorm_0.75 | 0.75 | 154.0727 (+71.6%) | 7.2223 (+11.9%) | 4.1623 (-5.2%) | 🟢 **239.4693 (+3.1%)** | 🟢 **12.5245 (-0.7%)** | 34 |
-| SnapKV_0.75 | 0.75 | 🔴 *186.7704 (+108.0%)* | 10.5044 (+62.7%) | 4.2048 (-4.3%) | 238.1666 (+2.5%) | 🟢 **12.5245 (-0.7%)** | 34 |
-| PyramidKV_0.75 | 0.75 | 186.7068 (+107.9%) | 🔴 *11.0597 (+71.3%)* | 🔴 *4.3937 (+0.0%)* | 🔴 *230.1501 (-0.9%)* | 12.5249 (-0.7%) | 35 |
-
-<p align="center"><strong>表 2：pg19 数据集评测结果（1 条样本，速度指标为 5 次平均）</strong></p>
+<p align="center"><strong>表 1：wikitext 数据集评测结果（100 条样本，速度指标为 3 次平均）</strong></p>
 
 | 方法 | 压缩比 | PPL | TTFT (ms) | TPOT (ms) | Throughput (tok/s) | FLOPs (G) | 压缩后长度 |
 |------|--------|-----|-----------|-----------|-------------------|-----------|-----------|
-| Baseline | N/A | 🟢 **34.9610** | 🟢 **8.9067** | 4.1507 | 239.8888 | 🔴 *38.0755* | 512 |
-| Knorm_0.25 | 0.25 | 40.2626 (+15.2%) | 9.7278 (+9.2%) | 4.0904 (-1.5%) | 242.1560 (+0.9%) | 37.9748 (-0.3%) | 384 |
-| SnapKV_0.25 | 0.25 | 37.9948 (+8.7%) | 13.0968 (+47.0%) | 🔴 *4.2097 (+1.4%)* | 🔴 *232.4570 (-3.1%)* | 37.9748 (-0.3%) | 384 |
-| PyramidKV_0.25 | 0.25 | 37.9948 (+8.7%) | 🔴 *15.1501 (+70.1%)* | 4.0550 (-2.3%) | 238.0355 (-0.8%) | 37.9748 (-0.3%) | 384 |
-| Knorm_0.5 | 0.5 | 43.6806 (+24.9%) | 9.1549 (+2.8%) | 4.0514 (-2.4%) | 244.2957 (+1.8%) | 37.8742 (-0.5%) | 256 |
-| SnapKV_0.5 | 0.5 | 39.0864 (+11.8%) | 11.6788 (+31.1%) | 🟢 **3.8103 (-8.2%)** | 🟢 **254.3479 (+6.0%)** | 37.8742 (-0.5%) | 256 |
-| PyramidKV_0.5 | 0.5 | 40.2912 (+15.2%) | 12.6971 (+42.6%) | 3.9794 (-4.1%) | 243.8565 (+1.7%) | 37.8742 (-0.5%) | 256 |
-| Knorm_0.75 | 0.75 | 🔴 *46.0675 (+31.8%)* | 9.2072 (+3.4%) | 4.0888 (-1.5%) | 243.9042 (+1.7%) | 🟢 **37.7735 (-0.8%)** | 128 |
-| SnapKV_0.75 | 0.75 | 42.2382 (+20.8%) | 11.7828 (+32.3%) | 4.0188 (-3.2%) | 243.0827 (+1.3%) | 🟢 **37.7735 (-0.8%)** | 128 |
-| PyramidKV_0.75 | 0.75 | 42.2382 (+20.8%) | 12.8376 (+44.1%) | 3.9454 (-4.9%) | 245.4756 (+2.3%) | 🟢 **37.7735 (-0.8%)** | 128 |
+| Baseline | N/A | 🟢 **72.1837** | 11.0642 | 6.7950 | 177.7008 | 🔴 *18.1255* | 256 |
+| Knorm_0.25 | 0.25 | 81.6109 (+13.1%) | 10.0524 (-9.1%) | 5.1481 (-24.2%) | 220.7982 (+24.3%) | 18.1003 (-0.1%) | 192 |
+| SnapKV_0.25 | 0.25 | 77.9068 (+7.9%) | 11.6787 (+5.6%) | 4.0509 (-40.4%) | 242.9940 (+36.7%) | 18.1003 (-0.1%) | 192 |
+| PyramidKV_0.25 | 0.25 | 77.9068 (+7.9%) | 11.4102 (+3.1%) | 3.8695 (-43.1%) | 248.2474 (+39.7%) | 18.1003 (-0.1%) | 192 |
+| Knorm_0.5 | 0.5 | 100.1168 (+38.7%) | 🟢 **8.7393 (-21.0%)** | 4.3419 (-36.1%) | 244.4101 (+37.5%) | 18.0752 (-0.3%) | 128 |
+| SnapKV_0.5 | 0.5 | 85.7533 (+18.8%) | 11.4793 (+3.8%) | 🟢 **3.6689 (-46.0%)** | 🟢 **259.2184 (+45.9%)** | 18.0752 (-0.3%) | 128 |
+| PyramidKV_0.5 | 0.5 | 86.3538 (+19.6%) | 12.6259 (+14.1%) | 4.2407 (-37.6%) | 240.4276 (+35.3%) | 18.0752 (-0.3%) | 128 |
+| Knorm_0.75 | 0.75 | 🔴 *146.8435 (+103.4%)* | 13.9623 (+26.2%) | 8.8968 (+30.9%) | 120.6022 (-32.1%) | 🟢 **18.0500 (-0.4%)** | 64 |
+| SnapKV_0.75 | 0.75 | 101.0586 (+40.0%) | 19.5391 (+76.6%) | 8.9920 (+32.3%) | 112.3810 (-36.8%) | 🟢 **18.0500 (-0.4%)** | 64 |
+| PyramidKV_0.75 | 0.75 | 101.0586 (+40.0%) | 🔴 *20.1094 (+81.8%)* | 🔴 *9.0376 (+33.0%)* | 🔴 *108.3197 (-39.0%)* | 🟢 **18.0500 (-0.4%)** | 64 |
+
+<p align="center"><strong>表 2：pg19 数据集评测结果（1 条样本，速度指标为 3 次平均）</strong></p>
+
+| 方法 | 压缩比 | PPL | TTFT (ms) | TPOT (ms) | Throughput (tok/s) | FLOPs (G) | 压缩后长度 |
+|------|--------|-----|-----------|-----------|-------------------|-----------|-----------|
+| Baseline | N/A | 🟢 **26.0201** | 🟢 **18.7468** | 8.9500 | 110.8324 | 🔴 *83.4491* | 1024 |
+| Knorm_0.25 | 0.25 | 29.1908 (+12.2%) | 22.1541 (+18.2%) | 🔴 *9.2118 (+2.9%)* | 🔴 *107.6163 (-2.9%)* | 83.0464 (-0.5%) | 768 |
+| SnapKV_0.25 | 0.25 | 28.7829 (+10.6%) | 29.5222 (+57.5%) | 8.1495 (-8.9%) | 121.3235 (+9.5%) | 83.0464 (-0.5%) | 768 |
+| PyramidKV_0.25 | 0.25 | 28.7462 (+10.5%) | 29.5471 (+57.6%) | 9.1169 (+1.9%) | 107.8088 (-2.7%) | 83.0464 (-0.5%) | 768 |
+| Knorm_0.5 | 0.5 | 32.5840 (+25.2%) | 21.3124 (+13.7%) | 8.1794 (-8.6%) | 121.3963 (+9.5%) | 82.6438 (-1.0%) | 512 |
+| SnapKV_0.5 | 0.5 | 27.4977 (+5.7%) | 25.4709 (+35.9%) | 🟢 **7.8501 (-12.3%)** | 🟢 **134.7596 (+21.6%)** | 82.6438 (-1.0%) | 512 |
+| PyramidKV_0.5 | 0.5 | 28.5141 (+9.6%) | 30.2488 (+61.4%) | 7.9142 (-11.6%) | 123.6977 (+11.6%) | 82.6438 (-1.0%) | 512 |
+| Knorm_0.75 | 0.75 | 🔴 *36.1740 (+39.0%)* | 24.7379 (+32.0%) | 8.1543 (-8.9%) | 120.8844 (+9.1%) | 🟢 **82.2411 (-1.4%)** | 256 |
+| SnapKV_0.75 | 0.75 | 27.1467 (+4.3%) | 30.6077 (+63.3%) | 8.3719 (-6.5%) | 117.1406 (+5.7%) | 🟢 **82.2411 (-1.4%)** | 256 |
+| PyramidKV_0.75 | 0.75 | 27.1467 (+4.3%) | 🔴 *34.7896 (+85.6%)* | 8.6728 (-3.1%) | 112.7110 (+1.7%) | 🟢 **82.2411 (-1.4%)** | 256 |
 
 ### 结果分析
 
-1. **wikitext 上，压缩带来的主要代价是 PPL 上升，而速度收益很有限。**  
-   Baseline 的 PPL 最低，为 `89.8056`。随着压缩比从 `0.25` 提高到 `0.75`，三种方法的 PPL 都明显上升，说明丢弃更多 KV 后文本建模质量持续下降。与此同时，`Throughput` 的最高提升只有 `+3.1%`，说明在当前短上下文、短生成长度和小模型设置下，压缩并没有换来很明显的端到端加速。
+1. **wikitext 上，压缩会带来质量损失，但中等压缩已经能换来明显 decode 收益。**
+   Baseline 的 PPL 最低，为 `72.1837`。Knorm 在压缩比提高后退化最明显，`0.75` 时 PPL 升到 `146.8435`；SnapKV 和 PyramidKV 在相同压缩比下保持得更好。速度方面，`Knorm_0.5` 的 `TTFT` 最低，为 `8.7393 ms`；`SnapKV_0.5` 的 `TPOT` 最低、`Throughput` 最高，分别为 `3.6689 ms` 和 `259.2184 tok/s`。
 
-2. **在 wikitext 这种较短上下文场景中，Knorm 的质量保持最好。**  
-   三个压缩比下，Knorm 都是压缩方法里 PPL 最低的：`101.6803`、`129.5990`、`154.0727`。SnapKV 和 PyramidKV 的 PPL 更高，尤其在 `0.75` 压缩时都超过 `186`。这说明本实验的 wikitext 样本平均长度只有约 `139` 个 token，基于注意力模式和分层预算的复杂策略还没有充分发挥长上下文优势，简单的 Knorm 反而更稳。
+2. **在 wikitext 上，注意力型方法比 Knorm 更稳。**
+   三个压缩比下，SnapKV 和 PyramidKV 的 PPL 都低于 Knorm；`0.25` 时二者都是 `77.9068`，`0.75` 时也都控制在 `101.0586`，明显好于 Knorm 的 `146.8435`。在固定 `256` token context 的设置下，基于注意力模式选择 token 的方法更能保留对后续预测有用的信息。
 
 3. **在 pg19 长文本上，SnapKV 和 PyramidKV 更能保留文本质量。**  
-   `0.25` 压缩时，SnapKV 和 PyramidKV 的 PPL 都是 `37.9948`，明显优于 Knorm 的 `40.2626`；`0.5` 压缩时，SnapKV 仍保持最优压缩 PPL `39.0864`；`0.75` 压缩时，SnapKV 和 PyramidKV 都是 `42.2382`，也优于 Knorm 的 `46.0675`。这说明依赖注意力分布选择 token 的方法在长上下文中更有价值，因为它们更容易保留真正影响后续预测的历史信息。
+   `0.25` 压缩时，PyramidKV 的压缩 PPL 最低，为 `28.7462`；`0.5` 压缩时，SnapKV 最低，为 `27.4977`；`0.75` 压缩时，SnapKV 和 PyramidKV 都是 `27.1467`，明显优于 Knorm 的 `36.1740`。这说明在长上下文下，依赖注意力分布选择 token 的方法仍然更有优势。
 
 4. **没有一种方法在所有指标上都占优。**  
-   Baseline 在两个数据集上都拥有最低 PPL 和最低 TTFT，因为它没有压缩开销。Knorm 的 TTFT 最接近 Baseline，说明它适合强调低额外开销的场景；SnapKV 在 pg19 的 `0.5` 压缩下拿到最优 `TPOT` 和 `Throughput`，说明在较长上下文里它能把更短 cache 的 decode 优势体现出来；PyramidKV 在这组实验中没有表现出相对 SnapKV 的稳定优势，说明其分层预算策略是否有效，和模型规模、上下文长度以及预算分配方式都有关。
+   Baseline 在两个数据集上都拥有最低 PPL；它在 pg19 上还保持了最低 `TTFT`。wikitext 上，`Knorm_0.5` 的 `TTFT` 最低，`SnapKV_0.5` 的 `TPOT` 和 `Throughput` 最好；pg19 上，`SnapKV_0.5` 也拿到最佳 `TPOT` 和 `Throughput`。这说明压缩策略是否带来收益，和压缩方法本身、输入长度、生成长度以及额外开销都有关系。
 
 5. **FLOPs 的下降方向正确，但绝对幅度很小。**  
-   两个数据集都呈现出“压缩比越高，FLOPs 越低”的趋势，但即使 `0.75` 压缩，FLOPs 下降也不到 `1%`。原因是这里使用的是 `pythia-70m`，模型本身较小，而且本实验只生成 `64` 个 token；总计算量仍主要由 prefill 和模型前馈部分占据，KV Cache 压缩节省的 decode 部分在总量中占比不高。
+   两个数据集都呈现出“压缩比越高，FLOPs 越低”的趋势。wikitext 在 `0.75` 压缩下下降约 `0.4%`，pg19 下降约 `1.4%`。说明更长输入和更长生成会放大 cache 缩短带来的收益，但总计算量仍然主要由 prefill 和前馈部分占据。
 
 6. **当前实验中的加速幅度受到小模型设置限制。**  
-   本实验使用的 `pythia-70m` 只有 6 层、hidden size 为 512，模型规模较小，KV Cache 相关计算在总计算量中的占比有限；同时速度测试只生成 `64` 个 token，压缩主要节省的 decode 开销还没有被充分放大。因此，虽然三种方法都按预期减少了 KV Cache 长度，但在当前配置下，FLOPs 和端到端速度的改善都较有限。若换用更大模型、更长上下文和更长生成长度，KV Cache 压缩带来的收益通常会更明显。
+   本实验使用的 `pythia-70m` 只有 6 层、hidden size 为 512，模型规模较小，KV Cache 相关计算在总计算量中的占比有限；wikitext 速度测试只生成 `32` 个 token，pg19 速度测试生成 `128` 个 token，压缩主要节省的 decode 开销仍然有限。因此，虽然三种方法都按预期减少了 KV Cache 长度，但在当前配置下，FLOPs 和端到端速度的改善都较有限。若换用更大模型、更长上下文和更长生成长度，KV Cache 压缩带来的收益通常会更明显。

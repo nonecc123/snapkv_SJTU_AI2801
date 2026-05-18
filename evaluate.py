@@ -23,7 +23,6 @@ DEFAULT_MODEL_DIR = os.path.join(os.path.dirname(__file__), "model")
 DEFAULT_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 
 COMPRESSION_RATIOS = [0.25, 0.5, 0.75]
-MAX_NEW_TOKENS = 128
 
 
 def set_seed(seed: int = 42):
@@ -119,16 +118,22 @@ def get_cache_layer_lengths(cache) -> list[int]:
     return lengths
 
 
-def compute_ppl_baseline(model, input_ids: torch.Tensor, device: torch.device):
+def compute_ppl_baseline(
+    model,
+    input_ids: torch.Tensor,
+    context_length: int,
+    eval_length: int,
+    device: torch.device,
+):
     """
     Baseline 也走 prefill/decode，避免和压缩方法走不同数值路径。
     """
     seq_len = input_ids.shape[1]
-    if seq_len <= 4:
+    if seq_len <= context_length:
         return float("inf")
 
-    context_len = seq_len // 2
-    trg_len = seq_len - context_len
+    context_len = min(context_length, seq_len - 1)
+    trg_len = min(eval_length, seq_len - context_len)
     context_ids = input_ids[:, :context_len]
 
     nlls = []
@@ -152,16 +157,23 @@ def compute_ppl_baseline(model, input_ids: torch.Tensor, device: torch.device):
     return math.exp(sum(nlls) / len(nlls))
 
 
-def compute_ppl_with_press(model, input_ids: torch.Tensor, press, device: torch.device):
+def compute_ppl_with_press(
+    model,
+    input_ids: torch.Tensor,
+    press,
+    context_length: int,
+    eval_length: int,
+    device: torch.device,
+):
     """
     hook 只影响后续 forward，因此先 prefill，再用压缩后的 cache 解码 target。
     """
     seq_len = input_ids.shape[1]
-    if seq_len <= 4:
+    if seq_len <= context_length:
         return float("inf")
 
-    context_len = seq_len // 2
-    trg_len = seq_len - context_len
+    context_len = min(context_length, seq_len - 1)
+    trg_len = min(eval_length, seq_len - context_len)
 
     context_ids = input_ids[:, :context_len]
 
@@ -195,9 +207,9 @@ def compute_ppl_with_press(model, input_ids: torch.Tensor, press, device: torch.
 
 
 def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.device,
-                          max_new_tokens: int = 128, max_context_length: int = 1024):
+                          max_new_tokens: int = 128, input_len: int = 1024):
     """测量 TTFT, TPOT, Throughput"""
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_context_length)
+    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=input_len)
     input_ids = inputs.input_ids.to(device)
     context_len = input_ids.shape[1]
 
@@ -288,8 +300,18 @@ def measure_speed_metrics(model, tokenizer, text: str, press, device: torch.devi
     }
 
 
-def evaluate_method(model, tokenizer, texts: list[str], method_name: str, press,
-                    device: torch.device, max_new_tokens: int = 128, max_context_length: int = 1024):
+def evaluate_method(
+    model,
+    tokenizer,
+    texts: list[str],
+    method_name: str,
+    press,
+    device: torch.device,
+    ppl_context_length: int,
+    ppl_eval_length: int,
+    speed_input_len: int,
+    speed_max_new_tokens: int,
+):
     results = {
         "method": method_name,
         "ppl_values": [],
@@ -311,18 +333,38 @@ def evaluate_method(model, tokenizer, texts: list[str], method_name: str, press,
 
         print(f"  [{method_name}] 样本 {i+1}/{len(texts)}...", end=" ", flush=True)
 
-        encodings = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_context_length)
+        ppl_max_length = ppl_context_length + ppl_eval_length
+        required_length = max(ppl_max_length, speed_input_len)
+        full_length = len(tokenizer(text).input_ids)
+        if full_length < required_length:
+            print(f"跳过（仅 {full_length} tokens，需要至少 {required_length}）")
+            continue
+
+        encodings = tokenizer(text, return_tensors="pt", truncation=True, max_length=ppl_max_length)
         input_ids = encodings.input_ids.to(device)
 
         if press:
-            ppl = compute_ppl_with_press(model, input_ids, press, device)
+            ppl = compute_ppl_with_press(
+                model,
+                input_ids,
+                press,
+                ppl_context_length,
+                ppl_eval_length,
+                device,
+            )
         else:
-            ppl = compute_ppl_baseline(model, input_ids, device)
+            ppl = compute_ppl_baseline(
+                model,
+                input_ids,
+                ppl_context_length,
+                ppl_eval_length,
+                device,
+            )
         results["ppl_values"].append(ppl)
 
         speed = measure_speed_metrics(model, tokenizer, text, press, device,
-                                      max_new_tokens=max_new_tokens,
-                                      max_context_length=max_context_length)
+                                      max_new_tokens=speed_max_new_tokens,
+                                      input_len=speed_input_len)
         results["ttft_values"].append(speed["ttft"])
         results["tpot_values"].append(speed["tpot"])
         results["throughput_values"].append(speed["throughput"])
@@ -461,10 +503,17 @@ def main():
     parser = argparse.ArgumentParser(description="KV Cache 压缩算法评测")
     parser.add_argument("--model-dir", type=str, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--data-dir", type=str, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS)
-    parser.add_argument("--max-context-length", type=int, default=1024)
+    parser.add_argument("--wikitext-context-length", type=int, default=256)
+    parser.add_argument("--wikitext-eval-length", type=int, default=32)
+    parser.add_argument("--pg19-context-length", type=int, default=1024)
+    parser.add_argument("--pg19-eval-length", type=int, default=128)
+    parser.add_argument("--wikitext-input-len", type=int, default=256)
+    parser.add_argument("--wikitext-max-new-tokens", type=int, default=32)
+    parser.add_argument("--pg19-input-len", type=int, default=1024)
+    parser.add_argument("--pg19-max-new-tokens", type=int, default=128)
     parser.add_argument("--compression-ratios", type=float, nargs="+", default=COMPRESSION_RATIOS)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--repeat-runs", type=int, default=1)
     parser.add_argument("--output-dir", type=str, default="outputs",
                         help="结果输出目录（默认 outputs/）")
     parser.add_argument("--datasets", type=str, nargs="+", default=None,
@@ -525,6 +574,14 @@ def main():
         if os.path.exists(wikitext_path):
             wikitext = load_from_disk(wikitext_path)
             wikitext_texts = [t for t in wikitext["test"]["text"] if len(t.strip()) > 50]
+            required_wikitext_len = max(
+                args.wikitext_context_length + args.wikitext_eval_length,
+                args.wikitext_input_len,
+            )
+            wikitext_texts = [
+                t for t in wikitext_texts
+                if len(tokenizer(t).input_ids) >= required_wikitext_len
+            ]
             total_valid = len(wikitext_texts)
             if args.wikitext_max_samples and args.wikitext_max_samples < total_valid:
                 n = args.wikitext_max_samples
@@ -543,9 +600,9 @@ def main():
         pg19_path = os.path.join(args.data_dir, "pg19")
         if os.path.exists(pg19_path):
             pg19 = load_from_disk(pg19_path)
-            pg19_text = pg19["test"]["text"][0][:args.max_context_length * 4]
+            pg19_text = pg19["test"]["text"][0]
             datasets_config["pg19"] = [pg19_text]
-            print(f"  pg19: 1 个样本（第 1 条书，截断到 {len(pg19_text)} 字符）")
+            print("  pg19: 1 个样本（第 1 条书）")
         else:
             print(f"  警告: pg19 数据集不存在于 {pg19_path}，跳过")
 
@@ -572,17 +629,36 @@ def main():
 
         for method_name, press in methods.items():
             print(f"\n--- {method_name} ---")
-            set_seed(args.seed)
+            repeated_results = []
 
-            results = evaluate_method(
-                model, tokenizer, texts, method_name, press, device,
-                max_new_tokens=args.max_new_tokens,
-                max_context_length=args.max_context_length,
-            )
+            for run_idx in range(args.repeat_runs):
+                if args.repeat_runs > 1:
+                    print(f"  第 {run_idx + 1}/{args.repeat_runs} 次")
+                set_seed(args.seed)
 
-            agg = aggregate_results([results])
+                if dataset_name == "wikitext":
+                    ppl_context_length = args.wikitext_context_length
+                    ppl_eval_length = args.wikitext_eval_length
+                    speed_input_len = args.wikitext_input_len
+                    speed_max_new_tokens = args.wikitext_max_new_tokens
+                else:
+                    ppl_context_length = args.pg19_context_length
+                    ppl_eval_length = args.pg19_eval_length
+                    speed_input_len = args.pg19_input_len
+                    speed_max_new_tokens = args.pg19_max_new_tokens
+
+                results = evaluate_method(
+                    model, tokenizer, texts, method_name, press, device,
+                    ppl_context_length=ppl_context_length,
+                    ppl_eval_length=ppl_eval_length,
+                    speed_input_len=speed_input_len,
+                    speed_max_new_tokens=speed_max_new_tokens,
+                )
+                repeated_results.append(results)
+                clear_gpu()
+
+            agg = aggregate_results(repeated_results)
             dataset_results[method_name] = agg
-            clear_gpu()
 
         table = format_markdown_table(dataset_results, dataset_name)
         ds_dir = os.path.join(os.path.dirname(__file__), args.output_dir, dataset_name)
